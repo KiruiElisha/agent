@@ -46,10 +46,14 @@ class AppInfo(TypedDict):
     branch: str
 
 
-class PatchBuildAppInfo(TypedDict):
+class _PatchBuildAppRequired(TypedDict):
     app: str
     url: str
     hash: str
+
+
+class PatchBuildAppInfo(_PatchBuildAppRequired, total=False):
+    assets_url: str  # the app's built assets in Press's asset store: extracted instead of building
 
 
 class CloneError(AgentException):
@@ -905,7 +909,34 @@ class PatchImageBuilder(Base, JobMixin):
             self._reinstall_app_deps(app)
 
         if self._has_ui_changes(app_path, old_hash, new_hash):
-            self._bench_build_app(app)
+            assets_url = patch_build_app_info.get("assets_url")
+            if not (assets_url and self._extract_stored_assets(app, assets_url)):
+                self._bench_build_app(app)
+
+    def _extract_stored_assets(self, app: str, url: str) -> bool:
+        """Use the app's assets built elsewhere (Press's asset store) instead of building them here.
+        Returns False when they can't be used, and the caller builds them."""
+        tarball = f"/tmp/{app}-assets.tar.gz"
+        script = (
+            (
+                "import importlib.util, sys; sys.argv = ['get_cached_app', APP, 'patch']; "
+                "spec = importlib.util.spec_from_file_location('g', '/usr/local/bin/get_cached_app.py'); "
+                "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g); "
+                "g.extract_assets(APP, TAR); g._update_assets_json(APP)"
+            )
+            .replace("APP", repr(app))
+            .replace("TAR", repr(tarball))
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "assets.tar.gz")
+                download_file(url, path)
+                self.execute(f"docker cp {shlex.quote(path)} {self.container_name}:{tarball}")
+            self._docker_exec(f"cd /home/frappe/frappe-bench && env/bin/python -c {shlex.quote(script)}")
+            return True
+        except Exception as e:
+            self.output["build"].append(f"Stored assets for {app} not used ({e}); building them")
+            return False
 
     def _has_ui_changes(self, app_path, old_hash, new_hash) -> bool:
         """If the two commits have UI changes"""

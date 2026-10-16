@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import shlex
 import shutil
 import sys
 import tarfile
@@ -229,3 +230,44 @@ class TestGetCachedApp(unittest.TestCase):
         with open(os.path.join(self.public, "frontend", "index.html")) as f:
             self.assertEqual(f.read(), "old")
         self.assertFalse(os.path.exists(os.path.join(self.bench, "apps", "builder", "hooks.py")))
+
+
+class TestPatchBuildStoredAssets(unittest.TestCase):
+    def get_builder(self, ui_changed: bool = True):
+        from agent.builder import PatchImageBuilder
+
+        builder = PatchImageBuilder.__new__(PatchImageBuilder)
+        builder.container_name = "patch-build-x"
+        builder.output = {"build": [], "push": []}
+        builder.execute = MagicMock(return_value={"output": ""})
+        builder._docker_exec = MagicMock(return_value="old\n")
+        builder._has_dependency_changes = MagicMock(return_value=False)
+        builder._has_ui_changes = MagicMock(return_value=ui_changed)
+        builder._bench_build_app = MagicMock()
+        return builder
+
+    def test_ui_change_extracts_stored_assets_instead_of_building(self):
+        builder = self.get_builder()
+        with patch("agent.builder.download_file") as download:
+            builder._pull_app({"app": "hrms", "url": "u", "hash": "new", "assets_url": "https://store/hrms"})
+
+        self.assertEqual(download.call_args.args[0], "https://store/hrms")
+        builder._bench_build_app.assert_not_called()
+        copied = builder.execute.call_args.args[0]
+        self.assertTrue(copied.startswith("docker cp "))
+        self.assertTrue(copied.endswith("patch-build-x:/tmp/hrms-assets.tar.gz"))
+        extract = shlex.split(builder._docker_exec.call_args.args[0])[-1]
+        self.assertIn("get_cached_app.py", extract)
+        self.assertIn("extract_assets('hrms', '/tmp/hrms-assets.tar.gz')", extract)
+
+    def test_ui_change_without_stored_assets_builds_them(self):
+        builder = self.get_builder()
+        builder._pull_app({"app": "hrms", "url": "u", "hash": "new"})
+        builder._bench_build_app.assert_called_once_with("hrms")
+
+    def test_stored_assets_that_fail_to_download_are_built_instead(self):
+        builder = self.get_builder()
+        with patch("agent.builder.download_file", side_effect=requests.ConnectionError("store unreachable")):
+            builder._pull_app({"app": "hrms", "url": "u", "hash": "new", "assets_url": "https://store/hrms"})
+        builder._bench_build_app.assert_called_once_with("hrms")
+        self.assertIn("Stored assets for hrms not used", builder.output["build"][-1])
