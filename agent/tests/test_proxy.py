@@ -269,7 +269,11 @@ class TestProxy(unittest.TestCase):
         with open(os.path.join(upstream_directory, "site.frappe.cloud"), "w") as f:
             f.write("active")
 
-        config = {"domain": self.tld, "nginx_directory": proxy.nginx_directory}
+        config = {
+            "domain": self.tld,
+            "nginx_directory": proxy.nginx_directory,
+            "press_url": "https://cloud.example.test",
+        }
         with patch.object(Proxy, "get_config", return_value=config):
             proxy._generate_proxy_config()
 
@@ -281,6 +285,15 @@ class TestProxy(unittest.TestCase):
         rendered = self._render_proxy_config()
 
         self.assertIn("real_ip_header CF-Connecting-IP;", rendered)
+
+    def test_unknown_site_redirects_to_the_press_dashboard(self):
+        """Unused names go to Press, which may sit on a different host from the root domain."""
+        rendered = self._render_proxy_config()
+        self.assertIn(
+            "return 307 https://cloud.example.test/dashboard/#/sites/new?domain=$host;",
+            rendered,
+        )
+        self.assertNotIn("https://frappe.cloud/dashboard/", rendered)
         first_server_block = rendered.index("server {")
         self.assertLess(rendered.index("set_real_ip_from 173.245.48.0/20;"), first_server_block)
         self.assertLess(rendered.index("set_real_ip_from 2400:cb00::/32;"), first_server_block)
