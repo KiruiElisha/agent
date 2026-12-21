@@ -347,6 +347,7 @@ class Proxy(Server):
                 "hosts": self.hosts,
                 "upstreams": self.upstreams,
                 "domain": config["domain"],
+                "press_url": (config.get("press_url") or f"https://{config['domain']}").rstrip("/"),
                 "wildcards": sorted(self.wildcards, key=lambda x: len(x)),
                 "nginx_directory": config["nginx_directory"],
                 "error_pages_directory": self.error_pages_directory,
