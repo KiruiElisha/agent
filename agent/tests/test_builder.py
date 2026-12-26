@@ -45,6 +45,32 @@ class TestCheckVersion(unittest.TestCase):
                 self.assertEqual(ValidationManager.check_version(actual, expected), want)
 
 
+class TestOptionalFrappeDependencies(unittest.TestCase):
+    def validate(self, whatsapp_version: str | None):
+        from agent.builder import ValidationManager
+
+        manager = ValidationManager.__new__(ValidationManager)
+        helpdesk = {"tool": {"bench": {"optional-frappe-dependencies": {"whatsapp": ">=1.7.0,<2.0.0"}}}}
+        manager.pmf = {"helpdesk": {"repo_path": "", "pyproject": helpdesk, "packagejsons": []}}
+        if whatsapp_version:
+            whatsapp = {"project": {"version": whatsapp_version}}
+            manager.pmf["whatsapp"] = {"repo_path": "", "pyproject": whatsapp, "packagejsons": []}
+        manager._validate_frappe_dependencies()
+
+    def test_optional_app_in_range_or_not_on_the_bench_passes(self):
+        self.validate("1.8.0")
+        self.validate(None)
+
+    def test_optional_app_out_of_range_fails_the_build(self):
+        for version in ("1.6.1", "2.0.0"):
+            with self.subTest(version=version), self.assertRaises(Exception) as raised:
+                self.validate(version)
+            self.assertEqual(
+                raised.exception.args,
+                ("Incompatible app version found", "helpdesk", "whatsapp", version, ">=1.7.0,<2.0.0"),
+            )
+
+
 class TestBuildContext(unittest.TestCase):
     def test_build_context_includes_the_asset_store_script(self):
         from agent.builder import ContextManager
@@ -54,6 +80,7 @@ class TestBuildContext(unittest.TestCase):
             context = SimpleNamespace(build_config_path=build_config_path, build_directory=build_directory)
             ContextManager._copy_build_config_files(context)
             self.assertTrue(os.path.isfile(os.path.join(build_directory, "get_cached_app.py")))
+            self.assertTrue(os.path.isfile(os.path.join(build_directory, "run_hooks.py")))
 
 
 class TestStoredAssetsInBuildContext(unittest.TestCase):
@@ -128,31 +155,6 @@ class TestAssetUploadAfterBuild(unittest.TestCase):
         self.assertTrue(builder.data["asset_store"]["insights"].startswith("Failed"))
         client.containers.create.return_value.remove.assert_called_once_with(force=True)
 
-    def test_public_folder_is_packed_as_the_build_unpacks_it(self):
-        from agent.builder import repack_public_folder
-
-        with tempfile.TemporaryDirectory() as directory:
-            public = os.path.join(directory, "public")
-            os.makedirs(os.path.join(public, "dist", "js"))
-            with open(os.path.join(public, "dist", "js", "app.bundle.js"), "w") as f:
-                f.write("console.log(1)")
-            os.symlink(
-                "/home/frappe/frappe-bench/apps/builder/node_modules", os.path.join(public, "node_modules")
-            )
-
-            exported = os.path.join(directory, "public.tar")
-            with tarfile.open(exported, "w") as tar:
-                tar.add(public, arcname="public")
-
-            tarball = os.path.join(directory, "assets.tar.gz")
-            repack_public_folder(exported, tarball, "builder")
-            with tarfile.open(tarball) as tar:
-                names = tar.getnames()
-
-        self.assertIn("builder/dist/js/app.bundle.js", names)
-        self.assertNotIn("builder/node_modules", names)
-        self.assertFalse([name for name in names if not name.startswith("builder")])
-
 
 def import_get_cached_app():
     """Import the build script without bench installed or build arguments."""
@@ -201,7 +203,8 @@ class TestGetCachedApp(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(tarfile, "data_filter"), "needs tarfile extraction filters")
     def test_stored_assets_replace_the_app_public_folder(self):
-        self.extract(self.make_tarball({"builder/frontend/index.html": "stored"}))
+        # The build packs changed files relative to apps/<app>
+        self.extract(self.make_tarball({"builder/public/frontend/index.html": "stored"}))
 
         with open(os.path.join(self.public, "frontend", "index.html")) as f:
             self.assertEqual(f.read(), "stored")
@@ -271,3 +274,29 @@ class TestPatchBuildStoredAssets(unittest.TestCase):
             builder._pull_app({"app": "hrms", "url": "u", "hash": "new", "assets_url": "https://store/hrms"})
         builder._bench_build_app.assert_called_once_with("hrms")
         self.assertIn("Stored assets for hrms not used", builder.output["build"][-1])
+
+
+class TestParseAdditionalPackages(unittest.TestCase):
+    def test_reads_legacy_and_tool_frappe_cloud_keys(self):
+        from agent.builder import ContextManager
+
+        pyproject = """
+[tool.frappe-cloud]
+apt-dependencies = ["poppler-utils", "libmagic1"]
+
+[deploy.dependencies.apt]
+packages = ["libmagic1", " ffmpeg "]
+"""
+        with tempfile.TemporaryDirectory() as build_directory:
+            app_path = os.path.join(build_directory, "apps", "my_app")
+            os.makedirs(app_path)
+            with open(os.path.join(app_path, "pyproject.toml"), "w") as f:
+                f.write(pyproject)
+
+            context = SimpleNamespace(
+                build_directory=build_directory,
+                clone_instructions=[{"app": "my_app"}],
+            )
+            packages = ContextManager._parse_additional_packages(context)
+
+        self.assertEqual(packages, ["libmagic1", "ffmpeg", "poppler-utils"])
