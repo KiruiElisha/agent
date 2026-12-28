@@ -18,6 +18,7 @@ import docker
 import jinja2
 import requests
 import semantic_version as sv
+import tomli
 
 from agent.base import PUBLISH_INTERVAL_SECONDS, Base, Throttle
 from agent.build_utils.validations import check_python_syntax, get_package_manager_files
@@ -287,15 +288,7 @@ class ContextManager(Base, JobMixin):
         packages = []
         for app in pmf:
             pyproject = pmf[app]["pyproject"] or {}
-            # Legacy key, not valid per PEP 518 (only [tool.*] is open to tools)
-            legacy_pkgs = (
-                pyproject.get("deploy", {}).get("dependencies", {}).get("apt", {}).get("packages", [])
-            )
-            tool_pkgs = pyproject.get("tool", {}).get("frappe-cloud", {}).get("apt-dependencies", [])
-
-            for p in [*legacy_pkgs, *tool_pkgs]:
-                p = p.strip()
-                packages.append(p)
+            packages.extend(parse_apt_packages(pyproject))
 
         return list(dict.fromkeys(packages))
 
@@ -833,6 +826,52 @@ class ImageBuilder(Base, JobMixin):
         return {"cleanup": True}
 
 
+IMAGE_BENCH_PATH = "/home/frappe/frappe-bench"
+
+# Anything else may be bundled, so an unknown kind of file rebuilds the frontend instead of leaving it stale
+FILES_OUTSIDE_THE_FRONTEND = (
+    ":(exclude)*.py",
+    ":(exclude)*.md",
+    ":(exclude)*.txt",
+    ":(exclude)*.toml",
+    ":(exclude)*.yml",
+    ":(exclude)*.yaml",
+    ":(exclude)*.csv",
+    ":(exclude)*.sh",
+    ":(exclude)*.po",
+    ":(exclude)*.pot",
+    ":(exclude)*/www/*",
+    ":(exclude)*/fixtures/*.json",
+    ":(exclude)*/doctype/*.json",
+    ":(exclude)*/report/*.json",
+    ":(exclude)*/workspace/*.json",
+    ":(exclude)*/print_format/*.json",
+)
+
+# Built files carry a hash in their name. The old ones must go first, or assets.json keeps naming them.
+REMOVE_BUILT_ASSETS = """
+import json, os, shutil
+def remove_built_assets(app, bench):
+    shutil.rmtree(os.path.join(bench, "apps", app, app, "public", "dist"), ignore_errors=True)
+    for name in ("assets.json", "assets-rtl.json"):
+        path = os.path.join(bench, "sites", "assets", name)
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            assets = json.load(f)
+        kept = {key: value for key, value in assets.items() if not value.startswith(f"/assets/{app}/dist/")}
+        with open(path, "w") as f:
+            json.dump(kept, f, indent=4)
+"""
+
+
+def parse_apt_packages(pyproject: dict) -> list[str]:
+    # Legacy key, not valid per PEP 518 (only [tool.*] is open to tools)
+    legacy_packages = pyproject.get("deploy", {}).get("dependencies", {}).get("apt", {}).get("packages", [])
+    tool_packages = pyproject.get("tool", {}).get("frappe-cloud", {}).get("apt-dependencies", [])
+    return [package.strip() for package in [*legacy_packages, *tool_packages]]
+
+
 class PatchImageBuilder(Base, JobMixin):
     def __init__(
         self,
@@ -895,6 +934,7 @@ class PatchImageBuilder(Base, JobMixin):
         app_path = f"/home/frappe/frappe-bench/apps/{app}"
         old_hash = self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip()
         self._docker_exec(f"git -C {app_path} fetch --depth 1 {url} {new_hash}")
+        self._refuse_new_system_packages(app, app_path, old_hash, new_hash)
         self._docker_exec(f"git -C {app_path} reset --hard HEAD")
         self._docker_exec(f"git -C {app_path} clean -fd")
         self._docker_exec(f"git -C {app_path} checkout {new_hash}")
@@ -905,14 +945,37 @@ class PatchImageBuilder(Base, JobMixin):
         if self._has_ui_changes(app_path, old_hash, new_hash):
             assets_url = patch_build_app_info.get("assets_url")
             if not (assets_url and self._extract_stored_assets(app, assets_url)):
+                self._install_node_packages(app)
                 self._bench_build_app(app)
+
+        if self._has_changes(app_path, old_hash, new_hash, "*.po"):
+            self._compile_translations(app)
+
+    def _refuse_new_system_packages(self, app: str, app_path: str, old_hash: str, new_hash: str):
+        """A patch build runs as the bench user, so it can't install apt packages"""
+        new_packages = self._get_apt_packages(app_path, new_hash) - self._get_apt_packages(app_path, old_hash)
+        if not new_packages:
+            return
+        message = (
+            f"{app} now needs system packages ({', '.join(sorted(new_packages))}). Run a full deploy instead."
+        )
+        self.output["build"].append(message)
+        self.publish_data(self.output)
+        raise AgentException({"output": message})
+
+    def _get_apt_packages(self, app_path: str, commit: str) -> set[str]:
+        pyproject = self._docker_exec(
+            f"git -C {app_path} show {commit}:pyproject.toml 2>/dev/null || true", publish=False
+        )
+        return set(parse_apt_packages(tomli.loads(pyproject)))
 
     def _extract_stored_assets(self, app: str, url: str) -> bool:
         """Use the app's assets built elsewhere (Press's asset store) instead of building them here.
         Returns False when they can't be used, and the caller builds them."""
         tarball = f"/tmp/{app}-assets.tar.gz"
-        script = (
+        script = REMOVE_BUILT_ASSETS + (
             (
+                f"remove_built_assets(APP, {IMAGE_BENCH_PATH!r}); "
                 "import importlib.util, sys; sys.argv = ['get_cached_app', APP, 'patch']; "
                 "spec = importlib.util.spec_from_file_location('g', '/usr/local/bin/get_cached_app.py'); "
                 "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g); "
@@ -926,24 +989,26 @@ class PatchImageBuilder(Base, JobMixin):
                 path = os.path.join(directory, "assets.tar.gz")
                 download_file(url, path)
                 self.execute(f"docker cp {shlex.quote(path)} {self.container_name}:{tarball}")
-            self._docker_exec(f"cd /home/frappe/frappe-bench && env/bin/python -c {shlex.quote(script)}")
+            self._docker_exec(f"cd {IMAGE_BENCH_PATH} && python$PYTHON_VERSION -c {shlex.quote(script)}")
             return True
         except Exception as e:
             self.output["build"].append(f"Stored assets for {app} not used ({e}); building them")
             return False
 
     def _has_ui_changes(self, app_path, old_hash, new_hash) -> bool:
-        """If the two commits have UI changes"""
-        out = self._docker_exec(
-            f"git -C {app_path} diff --name-only {old_hash} {new_hash} -- '*.vue' '*.js' '*.jsx'",
-            publish=False,
-        )
-        return bool(out.strip())
+        """If the two commits differ in any file that could end up in the built frontend"""
+        return self._has_changes(app_path, old_hash, new_hash, ".", *FILES_OUTSIDE_THE_FRONTEND)
 
     def _has_dependency_changes(self, app_path, old_hash, new_hash) -> bool:
         """If the two commits have python dependency changes"""
+        return self._has_changes(
+            app_path, old_hash, new_hash, "requirements.txt", "pyproject.toml", "setup.py", "setup.cfg"
+        )
+
+    def _has_changes(self, app_path, old_hash, new_hash, *pathspecs: str) -> bool:
+        files = " ".join(shlex.quote(pathspec) for pathspec in pathspecs)
         out = self._docker_exec(
-            f"git -C {app_path} diff --name-only {old_hash} {new_hash} -- requirements.txt pyproject.toml",
+            f"git -C {app_path} diff --name-only {old_hash} {new_hash} -- {files}",
             publish=False,
         )
         return bool(out.strip())
@@ -951,6 +1016,16 @@ class PatchImageBuilder(Base, JobMixin):
     def _reinstall_app_deps(self, app):
         pip = "/home/frappe/frappe-bench/env/bin/python -m pip"
         self._docker_exec(f"{pip} install -e /home/frappe/frappe-bench/apps/{app}")
+
+    def _install_node_packages(self, app):
+        self._docker_exec(f"cd {IMAGE_BENCH_PATH} && bench setup requirements --node {app}")
+
+    def _compile_translations(self, app):
+        """`bench compile-po-to-mo` only exists from Frappe v15.24.0"""
+        self._docker_exec(
+            f"cd {IMAGE_BENCH_PATH} && if grep -qs compile-po-to-mo apps/frappe/frappe/commands/gettext.py; "
+            f"then bench compile-po-to-mo --app {app}; fi"
+        )
 
     def _bench_build_app(self, app):
         self._docker_exec(f"cd /home/frappe/frappe-bench && bench build --app {app} --hard-link")
@@ -995,9 +1070,6 @@ class PatchImageBuilder(Base, JobMixin):
     def _cleanup_container(self):
         with contextlib.suppress(Exception):
             self.execute(f"docker rm -f {self.container_name}")
-
-
-IMAGE_BENCH_PATH = "/home/frappe/frappe-bench"
 
 
 def download_file(url: str, path: str) -> None:

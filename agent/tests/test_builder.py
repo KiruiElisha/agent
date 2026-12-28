@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -14,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import requests
 
 import agent
+import agent.exceptions
 
 
 class TestCheckVersion(unittest.TestCase):
@@ -243,7 +246,8 @@ class TestPatchBuildStoredAssets(unittest.TestCase):
         builder.container_name = "patch-build-x"
         builder.output = {"build": [], "push": []}
         builder.execute = MagicMock(return_value={"output": ""})
-        builder._docker_exec = MagicMock(return_value="old\n")
+        builder._docker_exec = MagicMock(return_value="")
+        builder._has_changes = MagicMock(return_value=False)
         builder._has_dependency_changes = MagicMock(return_value=False)
         builder._has_ui_changes = MagicMock(return_value=ui_changed)
         builder._bench_build_app = MagicMock()
@@ -274,6 +278,149 @@ class TestPatchBuildStoredAssets(unittest.TestCase):
             builder._pull_app({"app": "hrms", "url": "u", "hash": "new", "assets_url": "https://store/hrms"})
         builder._bench_build_app.assert_called_once_with("hrms")
         self.assertIn("Stored assets for hrms not used", builder.output["build"][-1])
+
+
+class TestPatchBuildAgainstRealRepository(unittest.TestCase):
+    """Runs the container's commands on this machine, in a bench folder with one app"""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+        self.bench = os.path.join(self.root, "frappe-bench")
+        self.app = os.path.join(self.bench, "apps", "crm")
+        self.assets = os.path.join(self.bench, "sites", "assets")
+        os.makedirs(self.assets)
+        self.commands: list[str] = []
+        self.write(f"{self.root}/tools/bench/cli.py", "import os\ndef change_working_directory(): pass\n")
+        self.write(f"{self.root}/tools/bench/__init__.py", "")
+        self.write(f"{self.app}/pyproject.toml", '[project]\nname = "crm"\n')
+        self.write(f"{self.app}/crm/api.py", "")
+        self.git("init", "-q")
+        self.old = self.commit({})
+
+    def write(self, path: str, content: str):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+
+    def git(self, *args: str) -> str:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        return subprocess.check_output(["git", "-C", self.app, *identity, *args], text=True).strip()
+
+    def commit(self, files: dict[str, str]) -> str:
+        for path, content in files.items():
+            self.write(f"{self.app}/{path}", content)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "change", "--allow-empty")
+        return self.git("rev-parse", "HEAD")
+
+    def run_here(self, command: str, publish: bool = True) -> str:
+        if " bench " in command or " -m pip " in command:
+            self.commands.append(command)
+            return ""
+        script = os.path.join(os.path.dirname(agent.__file__), "build_configs", "get_cached_app.py")
+        command = command.replace("/home/frappe/frappe-bench", self.bench)
+        command = command.replace("/usr/local/bin/get_cached_app.py", script)
+        env = {**os.environ, "PYTHON_VERSION": "3", "PYTHONPATH": f"{self.root}/tools"}
+        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=env)
+        if result.returncode:
+            raise Exception(result.stderr)
+        return result.stdout
+
+    def patch_to(self, new: str, **app_info):
+        from agent.builder import PatchImageBuilder
+
+        self.git("checkout", "-q", self.old)
+        builder = PatchImageBuilder.__new__(PatchImageBuilder)
+        builder.container_name = "patch-build-x"
+        builder.output = {"build": [], "push": []}
+        builder.publish_data = MagicMock()
+        builder._docker_exec = self.run_here
+        builder._pull_app({"app": "crm", "url": self.app, "hash": new, **app_info})
+        return builder
+
+    def test_python_only_change_runs_no_frontend_or_pip_step(self):
+        self.patch_to(
+            self.commit(
+                {
+                    "crm/api.py": "x = 1",
+                    "crm/crm/doctype/lead/lead.json": "{}",
+                    "crm/www/portal.html": "<p>",
+                    "README.md": "x",
+                }
+            )
+        )
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.git("show", "HEAD:crm/api.py"), "x = 1")
+
+    def test_every_kind_of_frontend_file_rebuilds_the_app(self):
+        for path in (
+            "frontend/src/main.ts",
+            "crm/public/css/crm.css",
+            "crm/public/scss/crm.bundle.scss",
+            "frontend/src/logo.svg",
+            "frontend/src/locale/en.json",
+            "frontend/index.html",
+            "crm/public/js/crm.bundle.js",
+        ):
+            with self.subTest(path=path):
+                self.commands.clear()
+                self.git("checkout", "-q", self.old)
+                self.patch_to(self.commit({path: "x"}))
+                self.assertIn("bench build --app crm", self.commands[-1])
+
+    def test_new_javascript_package_is_installed_before_the_build(self):
+        self.patch_to(self.commit({"package.json": "{}"}))
+        self.assertIn("bench setup requirements --node crm", self.commands[0])
+        self.assertIn("bench build --app crm", self.commands[1])
+
+    def test_translation_change_is_compiled(self):
+        self.patch_to(self.commit({"crm/locale/sw.po": "x"}))
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("bench compile-po-to-mo --app crm", self.commands[0])
+
+    def test_new_system_package_is_refused_and_the_app_is_left_on_its_old_commit(self):
+        new = self.commit({"pyproject.toml": '[tool.frappe-cloud]\napt-dependencies = ["ffmpeg"]\n'})
+        with self.assertRaises(agent.exceptions.AgentException) as raised:
+            self.patch_to(new)
+        self.assertIn("crm now needs system packages (ffmpeg)", str(raised.exception.data))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+
+    def test_stored_assets_replace_the_old_bundle_in_the_assets_index(self):
+        new = self.commit({"crm/public/js/crm.bundle.js": "new"})
+        old_bundle = f"{self.app}/crm/public/dist/js/crm.bundle.OLD.js"
+        self.write(old_bundle, "old")
+        index = {
+            "crm.bundle.js": "/assets/crm/dist/js/crm.bundle.OLD.js",
+            "desk.bundle.js": "/assets/frappe/dist/js/desk.bundle.A.js",
+        }
+        self.write(f"{self.assets}/assets.json", json.dumps(index))
+        built = f"{self.root}/built"
+        self.write(f"{built}/crm/public/dist/js/crm.bundle.NEW.js", "new")
+        self.git("checkout", "-q", self.old)
+
+        def download(url, path):
+            with tarfile.open(path, "w:gz") as tar:
+                tar.add(f"{built}/crm", arcname="crm")
+
+        def copy_into_container(builder, command, **kwargs):
+            source, target = shlex.split(command)[-2:]
+            shutil.copy(source, target.split(":")[1])
+            self.addCleanup(os.remove, target.split(":")[1])
+
+        with patch("agent.builder.download_file", side_effect=download), patch(
+            "agent.builder.PatchImageBuilder.execute", copy_into_container
+        ):
+            builder = self.patch_to(new, assets_url="https://store/crm")
+
+        self.assertEqual(builder.output["build"], [])
+        self.assertEqual(self.commands, [])
+        with open(f"{self.assets}/assets.json") as f:
+            index = json.load(f)
+        self.assertEqual(index["crm.bundle.js"], "/assets/crm/dist/js/crm.bundle.NEW.js")
+        self.assertEqual(index["desk.bundle.js"], "/assets/frappe/dist/js/desk.bundle.A.js")
+        self.assertFalse(os.path.exists(old_bundle))
 
 
 class TestParseAdditionalPackages(unittest.TestCase):
