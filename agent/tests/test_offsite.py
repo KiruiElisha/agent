@@ -6,6 +6,8 @@ from agent.offsite import get_rclone_provider, get_s3_client
 
 OCI_ENDPOINT = "https://namespace.compat.objectstorage.me-jeddah-1.oraclecloud.com"
 
+R2_ENDPOINT = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
+
 
 def offsite_auth(provider: str, region: str, endpoint_url: str | None) -> dict:
     return {
@@ -39,6 +41,17 @@ class TestOffsiteS3Client(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "OCI offsite storage needs ENDPOINT_URL"):
             get_s3_client(offsite_auth("OCI", "me-jeddah-1", None))
 
+    def test_r2_client_uploads_to_the_r2_endpoint_not_to_aws(self):
+        client = get_s3_client(offsite_auth("Cloudflare R2", "auto", R2_ENDPOINT))
+
+        self.assertEqual(client.meta.endpoint_url, R2_ENDPOINT)
+        url = client.generate_presigned_url("get_object", Params={"Bucket": "backups", "Key": "a.gz"})
+        self.assertTrue(url.startswith(f"{R2_ENDPOINT}/backups/a.gz"), url)
+
+    def test_r2_without_an_endpoint_fails_instead_of_uploading_to_aws(self):
+        with self.assertRaisesRegex(ValueError, "Cloudflare R2 offsite storage needs ENDPOINT_URL"):
+            get_s3_client(offsite_auth("Cloudflare R2", "auto", None))
+
 
 class TestOffsiteRcloneProvider(unittest.TestCase):
     def test_aws_maps_to_the_aws_provider_and_regional_endpoint(self):
@@ -51,6 +64,12 @@ class TestOffsiteRcloneProvider(unittest.TestCase):
         self.assertEqual(
             get_rclone_provider(offsite_auth("OCI", "me-jeddah-1", OCI_ENDPOINT)),
             ("Other", OCI_ENDPOINT),
+        )
+
+    def test_r2_maps_to_the_cloudflare_provider_and_the_r2_endpoint(self):
+        self.assertEqual(
+            get_rclone_provider(offsite_auth("Cloudflare R2", "auto", R2_ENDPOINT)),
+            ("Cloudflare", R2_ENDPOINT),
         )
 
     def test_unknown_provider_raises_key_error_so_the_job_fails_with_a_clear_message(self):

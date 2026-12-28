@@ -31,6 +31,7 @@ from agent.bench import Bench
 from agent.exceptions import BenchNotExistsException, RegistryDownException
 from agent.job import Job, Step, job, step
 from agent.nfs_handler import NFSHandler
+from agent.offsite import PROVIDERS
 from agent.patch_handler import run_patches
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
@@ -1100,6 +1101,7 @@ class Server(Base):
             "show": self.execute("git show", directory=directory)["output"],
             "python": platform.python_version(),
             "services": get_supervisor_processes_status(),
+            "offsite_providers": list(PROVIDERS),
         }
 
     def status(self, mariadb_root_password):
